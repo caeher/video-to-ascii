@@ -10,6 +10,8 @@ const COLOR_MAP: Record<AsciiColorMode, { fill: string; glow?: string }> = {
 
 const MIN_CELL_PX = 6
 
+type AsciiCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
+
 export function resolveFontFamily(): string {
   if (typeof document !== 'undefined' && document.fonts.check('12px "Space Mono"')) {
     return '"Space Mono", monospace'
@@ -72,8 +74,45 @@ export function renderAsciiToCanvas(
   drawAscii(ctx, lines, { width, height, cols, rows, colorMode, fontFamily })
 }
 
+/** Paints ASCII into an ImageBitmap. Safe to call from a worker (no document). */
+export function renderAsciiToImageBitmap(
+  lines: string[],
+  options: RenderAsciiOptions,
+): ImageBitmap {
+  const { width, height, cols, rows } = options
+  const canvas = new OffscreenCanvas(width, height)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    throw new Error('Could not create offscreen canvas context')
+  }
+
+  const charH = height / rows
+  if (charH < MIN_CELL_PX) {
+    const scaleW = cols * MIN_CELL_PX
+    const scaleH = rows * MIN_CELL_PX
+    const offscreen = new OffscreenCanvas(scaleW, scaleH)
+    const offCtx = offscreen.getContext('2d')
+    if (!offCtx) {
+      throw new Error('Could not create offscreen canvas context')
+    }
+
+    drawAscii(offCtx, lines, {
+      ...options,
+      width: scaleW,
+      height: scaleH,
+    })
+
+    ctx.imageSmoothingEnabled = false
+    ctx.drawImage(offscreen, 0, 0, width, height)
+  } else {
+    drawAscii(ctx, lines, options)
+  }
+
+  return canvas.transferToImageBitmap()
+}
+
 function drawAscii(
-  ctx: CanvasRenderingContext2D,
+  ctx: AsciiCanvasContext,
   lines: string[],
   options: RenderAsciiOptions,
 ): void {
