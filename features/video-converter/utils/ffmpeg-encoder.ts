@@ -144,40 +144,57 @@ export function resetFFmpegCache(): void {
   loadPromise = null
 }
 
+function asciiFrameFileName(frameIndex: number): string {
+  return `frame_${String(frameIndex + 1).padStart(4, '0')}.png`
+}
+
+function bytesFromFileData(data: Uint8Array | string): Uint8Array {
+  if (typeof data === 'string') {
+    throw new Error('MP4 encoding produced a text file instead of binary data')
+  }
+  return data
+}
+
 async function cleanupFrameFiles(ffmpeg: FFmpegInstance, frameCount: number): Promise<void> {
   for (let i = 0; i < frameCount; i++) {
-    const name = `frame_${String(i + 1).padStart(4, '0')}.png`
-    await ffmpeg.deleteFile(name).catch(() => {})
+    await ffmpeg.deleteFile(asciiFrameFileName(i)).catch(() => {})
   }
   await ffmpeg.deleteFile('output.mp4').catch(() => {})
 }
 
-export async function encodeFramesToMp4(
-  frames: Blob[],
+export async function writeAsciiFrame(
+  blob: Blob,
+  frameIndex: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('Export cancelled', 'AbortError')
+  }
+
+  const ffmpeg = await loadFFmpeg({ signal })
+  await ffmpeg.writeFile(asciiFrameFileName(frameIndex), await fetchFile(blob), { signal })
+}
+
+export async function deleteStreamedAsciiFrames(frameCount: number): Promise<void> {
+  if (!ffmpegInstance?.loaded || frameCount <= 0) return
+  await cleanupFrameFiles(ffmpegInstance, frameCount)
+}
+
+export async function encodeWrittenFramesToMp4(
+  frameCount: number,
   fps: number,
   onProgress: (progress: number) => void,
   loadOptions?: EncodeMp4LoadOptions,
 ): Promise<Blob> {
-  if (frames.length === 0) {
+  if (frameCount <= 0) {
     throw new Error('No frames to encode')
   }
 
   const ffmpeg = await loadFFmpeg(loadOptions)
-  const frameProgressStart = 70
-  const frameProgressRange = 30
 
   try {
-    for (let i = 0; i < frames.length; i++) {
-      if (loadOptions?.signal?.aborted) {
-        throw new DOMException('Export cancelled', 'AbortError')
-      }
-
-      const name = `frame_${String(i + 1).padStart(4, '0')}.png`
-      await ffmpeg.writeFile(name, await fetchFile(frames[i]), { signal: loadOptions?.signal })
-
-      const writeProgress =
-        frameProgressStart + ((i + 1) / frames.length) * frameProgressRange * 0.5
-      onProgress(writeProgress)
+    if (loadOptions?.signal?.aborted) {
+      throw new DOMException('Export cancelled', 'AbortError')
     }
 
     await ffmpeg.exec(
@@ -200,8 +217,7 @@ export async function encodeFramesToMp4(
     onProgress(95)
 
     const data = await ffmpeg.readFile('output.mp4', 'binary', { signal: loadOptions?.signal })
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer)
-    const mp4Blob = new Blob([bytes], { type: 'video/mp4' })
+    const mp4Blob = new Blob([bytesFromFileData(data)], { type: 'video/mp4' })
 
     if (mp4Blob.size === 0) {
       throw new Error('MP4 encoding produced an empty file')
@@ -210,7 +226,44 @@ export async function encodeFramesToMp4(
     onProgress(100)
     return mp4Blob
   } finally {
-    await cleanupFrameFiles(ffmpeg, frames.length)
+    await cleanupFrameFiles(ffmpeg, frameCount)
+  }
+}
+
+export async function encodeFramesToMp4(
+  frames: Blob[],
+  fps: number,
+  onProgress: (progress: number) => void,
+  loadOptions?: EncodeMp4LoadOptions,
+): Promise<Blob> {
+  if (frames.length === 0) {
+    throw new Error('No frames to encode')
+  }
+
+  await loadFFmpeg(loadOptions)
+  const frameProgressStart = 70
+  const frameProgressRange = 30
+  let handedOff = false
+
+  try {
+    for (let i = 0; i < frames.length; i++) {
+      if (loadOptions?.signal?.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError')
+      }
+
+      await writeAsciiFrame(frames[i], i, loadOptions?.signal)
+
+      const writeProgress =
+        frameProgressStart + ((i + 1) / frames.length) * frameProgressRange * 0.5
+      onProgress(writeProgress)
+    }
+
+    handedOff = true
+    return await encodeWrittenFramesToMp4(frames.length, fps, onProgress, loadOptions)
+  } finally {
+    if (!handedOff) {
+      await deleteStreamedAsciiFrames(frames.length)
+    }
   }
 }
 
