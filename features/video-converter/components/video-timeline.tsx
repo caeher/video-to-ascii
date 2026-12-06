@@ -86,7 +86,8 @@ export function VideoTimeline({
         disabled={sliderDisabled}
         aria-label="Video timeline"
         aria-valuetext={`${formatClock(shown)} / ${formatClock(safeDuration)}`}
-        className="py-1"
+        trackClassName="h-1"
+        className="py-2"
       />
     </div>
   )
