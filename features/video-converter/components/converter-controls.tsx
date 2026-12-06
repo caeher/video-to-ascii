@@ -2,7 +2,8 @@
 
 import { Slider } from '@/components/ui/slider'
 import { cn } from '@/lib/utils'
-import type { AsciiColorMode, AsciiConverterConfig, ConverterState } from '../types'
+import type { AsciiColorMode, AsciiConverterConfig, AsciiRampType, ConverterState } from '../types'
+import { ASCII_RAMP_PRESETS } from '../utils/ascii-mapper'
 import { VideoTimeline } from './video-timeline'
 
 interface ConverterControlsProps {
@@ -20,6 +21,15 @@ const COLOR_MODES: { value: AsciiColorMode; label: string }[] = [
   { value: 'phosphor', label: 'PHOSPHOR' },
   { value: 'white', label: 'WHITE' },
   { value: 'amber', label: 'AMBER' },
+]
+
+const RAMP_TYPES: { value: AsciiRampType; label: string }[] = [
+  { value: 'dense', label: 'DENSE' },
+  { value: 'standard', label: 'STANDARD' },
+  { value: 'blocks', label: 'BLOCKS' },
+  { value: 'binary', label: 'BINARY' },
+  { value: 'matrix', label: 'MATRIX' },
+  { value: 'custom', label: 'CUSTOM' },
 ]
 
 function ControlRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -156,6 +166,53 @@ export function ConverterControls({
           <span>-80</span>
           <span>+80</span>
         </div>
+      </ControlRow>
+
+      {/* Character ramp */}
+      <ControlRow label="Character set">
+        <div className="flex gap-1.5 flex-wrap" role="group" aria-label="ASCII character set">
+          {RAMP_TYPES.map(({ value, label }) => (
+            <TerminalButton
+              key={value}
+              onClick={() => onConfigChange({ rampType: value })}
+              active={config.rampType === value}
+              disabled={disabled}
+              className="px-2"
+            >
+              {label}
+            </TerminalButton>
+          ))}
+        </div>
+        {config.rampType === 'custom' ? (
+          <div className="flex flex-col gap-1">
+            <input
+              type="text"
+              value={config.customRamp}
+              onChange={(event) => onConfigChange({ customRamp: event.target.value })}
+              maxLength={128}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              disabled={disabled}
+              aria-label="Custom ASCII characters, dark to bright"
+              placeholder={ASCII_RAMP_PRESETS.standard}
+              className={cn(
+                'w-full font-mono text-xs px-2 py-1.5 rounded-sm',
+                'bg-terminal-surface border border-terminal-border text-phosphor',
+                'placeholder:text-muted-foreground',
+                'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                'disabled:opacity-30 disabled:cursor-not-allowed',
+              )}
+            />
+            <span className="text-[10px] text-muted-foreground tracking-widest uppercase">
+              {config.customRamp.length > 0 ? 'Dark → bright' : 'Empty uses dense'}
+            </span>
+          </div>
+        ) : (
+          <p className="font-mono text-[11px] leading-relaxed text-phosphor-dim break-all rounded-sm border border-terminal-border bg-terminal-surface px-2 py-1.5">
+            {ASCII_RAMP_PRESETS[config.rampType]}
+          </p>
+        )}
       </ControlRow>
 
       {/* Color mode */}
