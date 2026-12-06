@@ -11,10 +11,10 @@ const MAX_EXPORT_FRAMES = 3600
 export interface FrameGeneratorCallbacks {
   onProgress: (progress: number, frameIndex: number, totalFrames: number) => void
   shouldAbort: () => boolean
+  onFrameGenerated: (blob: Blob, frameIndex: number) => void | Promise<void>
 }
 
 export interface FrameGeneratorResult {
-  frames: Blob[]
   width: number
   height: number
   fps: number
@@ -122,15 +122,12 @@ export async function generateAsciiFrames(
   const wasPlaying = !video.paused
   video.pause()
 
-  const frames: Blob[] = []
-
   try {
     sampleCanvas.width = cols
     sampleCanvas.height = rows
 
     for (let i = 0; i < totalFrames; i++) {
       if (callbacks.shouldAbort()) {
-        frames.length = 0
         throw new Error('Export cancelled')
       }
 
@@ -163,14 +160,11 @@ export async function generateAsciiFrames(
       })
 
       const blob = await canvasToBlob(exportCanvas)
-      frames.push(blob)
+      await callbacks.onFrameGenerated(blob, i)
 
       const progress = ((i + 1) / totalFrames) * FRAME_PROGRESS_WEIGHT
       callbacks.onProgress(progress, i + 1, totalFrames)
     }
-  } catch (error) {
-    frames.length = 0
-    throw error
   } finally {
     await seekVideo(video, savedTime).catch(() => {})
     if (wasPlaying) {
@@ -178,7 +172,7 @@ export async function generateAsciiFrames(
     }
   }
 
-  return { frames, width, height, fps, totalFrames }
+  return { width, height, fps, totalFrames }
 }
 
 export function getExportEstimate(

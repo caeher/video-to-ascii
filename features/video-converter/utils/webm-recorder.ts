@@ -54,6 +54,9 @@ export function openWebmRecorder(
     recorder.onerror = () => reject(new Error('MediaRecorder failed during WebM encoding'))
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }))
   })
+  void recorded.catch(() => {
+    // cancel() stops the recorder without awaiting this promise
+  })
 
   const stopRecorder = (): void => {
     if (stopped || recorder.state === 'inactive') return
@@ -104,32 +107,5 @@ export function openWebmRecorder(
     cancel(): void {
       stopRecorder()
     },
-  }
-}
-
-export async function encodeFramesToWebm(
-  frames: Blob[],
-  width: number,
-  height: number,
-  _fps: number,
-  options: WebmEncodeOptions | ((progress: number) => void),
-): Promise<Blob> {
-  const resolved =
-    typeof options === 'function' ? { onProgress: options, shouldAbort: undefined } : options
-
-  if (frames.length === 0) {
-    throw new Error('No frames to encode')
-  }
-
-  const session = openWebmRecorder(width, height, frames.length, resolved)
-
-  try {
-    for (const frame of frames) {
-      await session.appendFrame(frame)
-    }
-    return await session.finish()
-  } catch (error) {
-    session.cancel()
-    throw error
   }
 }

@@ -230,41 +230,8 @@ export async function encodeWrittenFramesToMp4(
   }
 }
 
-export async function encodeFramesToMp4(
-  frames: Blob[],
-  fps: number,
-  onProgress: (progress: number) => void,
-  loadOptions?: EncodeMp4LoadOptions,
-): Promise<Blob> {
-  if (frames.length === 0) {
-    throw new Error('No frames to encode')
-  }
-
-  await loadFFmpeg(loadOptions)
-  const frameProgressStart = 70
-  const frameProgressRange = 30
-  let handedOff = false
-
-  try {
-    for (let i = 0; i < frames.length; i++) {
-      if (loadOptions?.signal?.aborted) {
-        throw new DOMException('Export cancelled', 'AbortError')
-      }
-
-      await writeAsciiFrame(frames[i], i, loadOptions?.signal)
-
-      const writeProgress =
-        frameProgressStart + ((i + 1) / frames.length) * frameProgressRange * 0.5
-      onProgress(writeProgress)
-    }
-
-    handedOff = true
-    return await encodeWrittenFramesToMp4(frames.length, fps, onProgress, loadOptions)
-  } finally {
-    if (!handedOff) {
-      await deleteStreamedAsciiFrames(frames.length)
-    }
-  }
+export function isFfmpegLoaded(): boolean {
+  return ffmpegInstance?.loaded === true
 }
 
 export async function preloadFFmpeg(options: FfmpegLoadOptions = {}): Promise<void> {

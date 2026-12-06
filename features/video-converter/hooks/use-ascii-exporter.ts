@@ -3,14 +3,23 @@
 import { useCallback, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { AsciiConverterConfig, ExportOptions, ExportState } from '../types'
-import { DEFAULT_FPS, generateAsciiFrames } from '../utils/frame-generator'
+import { getExportDimensions } from '../utils/grid-dimensions'
+import {
+  DEFAULT_FPS,
+  generateAsciiFrames,
+  validateExportVideo,
+} from '../utils/frame-generator'
 import {
   buildExportFilename,
+  deleteStreamedAsciiFrames,
   downloadBlob,
-  encodeFramesToMp4,
+  encodeWrittenFramesToMp4,
+  isFfmpegLoaded,
+  preloadFFmpeg,
   resetFFmpegCache,
+  writeAsciiFrame,
 } from '../utils/ffmpeg-encoder'
-import { encodeFramesToWebm } from '../utils/webm-recorder'
+import { openWebmRecorder } from '../utils/webm-recorder'
 
 interface UseAsciiExporterOptions {
   videoRef: RefObject<HTMLVideoElement | null>
@@ -27,6 +36,14 @@ const INITIAL_STATE: ExportState = {
 }
 
 const EXPORT_CANCELLED = 'Export cancelled'
+
+class AsciiFrameWriteError extends Error {
+  constructor(cause: unknown) {
+    const message = cause instanceof Error ? cause.message : 'Failed to write export frame'
+    super(message, { cause })
+    this.name = 'AsciiFrameWriteError'
+  }
+}
 
 function isExportCancelled(error: unknown): boolean {
   if (error instanceof Error && error.message === EXPORT_CANCELLED) return true
@@ -103,84 +120,18 @@ export function useAsciiExporter({
         await document.fonts.load('12px "Space Mono"').catch(() => {})
         await document.fonts.ready
 
-        setExportState({ status: 'rendering', progress: 0, phase: 'frames' })
-
         const fps = options.fps ?? DEFAULT_FPS
-        const { frames, width, height, totalFrames } = await generateAsciiFrames(
-          video,
-          config,
-          { ...options, fps },
-          {
-            onProgress: (progress, frameIndex, frameTotal) => {
-              setExportState({
-                status: 'rendering',
-                progress,
-                phase: 'frames',
-                frameIndex,
-                totalFrames: frameTotal,
-              })
-            },
-            shouldAbort: () => abortRef.current,
-          },
+        validateExportVideo(video, fps)
+        const { width, height } = getExportDimensions(
+          video.videoWidth,
+          video.videoHeight,
+          config.cols,
+          options.sizeMode,
         )
+        const totalFrames = Math.max(1, Math.ceil(video.duration * fps))
 
-        if (abortRef.current) throw new Error(EXPORT_CANCELLED)
-
-        setExportState({
-          status: 'encoding',
-          progress: 70,
-          phase: 'encode',
-          totalFrames,
-        })
-
-        let downloadFormat: 'mp4' | 'webm' = 'mp4'
-        let infoMessage: string | undefined
-        let outputBlob: Blob
-
-        try {
-          setExportState({
-            status: 'loading-ffmpeg',
-            progress: 70,
-            phase: 'load-encoder',
-            totalFrames,
-            infoMessage: 'First export downloads ~31 MB encoder — may take 1–2 min',
-          })
-
-          outputBlob = await encodeFramesToMp4(
-            frames,
-            fps,
-            progress => {
-              setExportState({
-                status: 'encoding',
-                progress,
-                phase: 'encode',
-                totalFrames,
-                downloadFormat: 'mp4',
-              })
-            },
-            { signal },
-          )
-        } catch (mp4Error) {
-          if (isExportCancelled(mp4Error) || abortRef.current) {
-            throw new Error(EXPORT_CANCELLED)
-          }
-
-          console.warn('MP4 export failed, falling back to WebM:', mp4Error)
-          resetFFmpegCache()
-
-          if (abortRef.current) throw new Error(EXPORT_CANCELLED)
-
-          const fallbackMessage = getMp4FallbackMessage(mp4Error)
-
-          setExportState({
-            status: 'encoding',
-            progress: 70,
-            phase: 'encode',
-            totalFrames,
-            infoMessage: fallbackMessage,
-          })
-
-          outputBlob = await encodeFramesToWebm(frames, width, height, fps, {
+        const exportViaWebm = async (fallbackMessage: string): Promise<Blob> => {
+          const session = openWebmRecorder(width, height, totalFrames, {
             onProgress: progress => {
               setExportState({
                 status: 'encoding',
@@ -194,11 +145,155 @@ export function useAsciiExporter({
             shouldAbort: () => abortRef.current,
           })
 
+          try {
+            setExportState({
+              status: 'encoding',
+              progress: 70,
+              phase: 'encode',
+              totalFrames,
+              downloadFormat: 'webm',
+              infoMessage: fallbackMessage,
+            })
+
+            await generateAsciiFrames(video, config, { ...options, fps }, {
+              onProgress: () => undefined,
+              shouldAbort: () => abortRef.current,
+              onFrameGenerated: blob => session.appendFrame(blob),
+            })
+
+            if (abortRef.current) throw new Error(EXPORT_CANCELLED)
+            return await session.finish()
+          } catch (error) {
+            session.cancel()
+            throw error
+          }
+        }
+
+        let downloadFormat: 'mp4' | 'webm' = 'mp4'
+        let infoMessage: string | undefined
+        let outputBlob: Blob | null = null
+
+        if (!isFfmpegLoaded()) {
+          setExportState({
+            status: 'loading-ffmpeg',
+            progress: 0,
+            phase: 'load-encoder',
+            totalFrames,
+            infoMessage: 'First export downloads ~31 MB encoder — may take 1–2 min',
+          })
+        }
+
+        let ffmpegReady = false
+        try {
+          await preloadFFmpeg({ signal })
+          if (abortRef.current) throw new Error(EXPORT_CANCELLED)
+          ffmpegReady = true
+        } catch (loadError) {
+          if (isExportCancelled(loadError) || abortRef.current) {
+            throw new Error(EXPORT_CANCELLED)
+          }
+
+          console.warn('MP4 export failed, falling back to WebM:', loadError)
+          resetFFmpegCache()
+          const fallbackMessage = getMp4FallbackMessage(loadError)
+          outputBlob = await exportViaWebm(fallbackMessage)
           downloadFormat = 'webm'
           infoMessage = fallbackMessage.replace(
             'Downloading WebM instead.',
             'Downloaded WebM instead.',
           )
+        }
+
+        if (ffmpegReady) {
+          let writtenFrames = 0
+          let mp4Error: unknown = null
+
+          try {
+            setExportState({ status: 'rendering', progress: 0, phase: 'frames', totalFrames })
+
+            await generateAsciiFrames(video, config, { ...options, fps }, {
+              onProgress: (progress, frameIndex, frameTotal) => {
+                setExportState({
+                  status: 'rendering',
+                  progress,
+                  phase: 'frames',
+                  frameIndex,
+                  totalFrames: frameTotal,
+                })
+              },
+              shouldAbort: () => abortRef.current,
+              onFrameGenerated: async (blob, frameIndex) => {
+                try {
+                  await writeAsciiFrame(blob, frameIndex, signal)
+                  writtenFrames = frameIndex + 1
+                } catch (error) {
+                  if (isExportCancelled(error)) throw error
+                  throw new AsciiFrameWriteError(error)
+                }
+              },
+            })
+          } catch (error) {
+            if (isExportCancelled(error) || abortRef.current) {
+              throw new Error(EXPORT_CANCELLED)
+            }
+            if (error instanceof AsciiFrameWriteError) {
+              mp4Error = error
+            } else {
+              await deleteStreamedAsciiFrames(writtenFrames)
+              throw error
+            }
+          }
+
+          if (!mp4Error) {
+            try {
+              if (abortRef.current) throw new Error(EXPORT_CANCELLED)
+
+              setExportState({
+                status: 'encoding',
+                progress: 70,
+                phase: 'encode',
+                totalFrames,
+              })
+
+              outputBlob = await encodeWrittenFramesToMp4(
+                writtenFrames,
+                fps,
+                progress => {
+                  setExportState({
+                    status: 'encoding',
+                    progress,
+                    phase: 'encode',
+                    totalFrames,
+                    downloadFormat: 'mp4',
+                  })
+                },
+                { signal },
+              )
+            } catch (encodeError) {
+              if (isExportCancelled(encodeError) || abortRef.current) {
+                throw new Error(EXPORT_CANCELLED)
+              }
+              mp4Error = encodeError
+            }
+          }
+
+          if (mp4Error) {
+            console.warn('MP4 export failed, falling back to WebM:', mp4Error)
+            resetFFmpegCache()
+            if (abortRef.current) throw new Error(EXPORT_CANCELLED)
+
+            const fallbackMessage = getMp4FallbackMessage(mp4Error)
+            outputBlob = await exportViaWebm(fallbackMessage)
+            downloadFormat = 'webm'
+            infoMessage = fallbackMessage.replace(
+              'Downloading WebM instead.',
+              'Downloaded WebM instead.',
+            )
+          }
+        }
+
+        if (!outputBlob) {
+          throw new Error('Export failed unexpectedly.')
         }
 
         if (abortRef.current) throw new Error(EXPORT_CANCELLED)
