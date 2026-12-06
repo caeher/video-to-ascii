@@ -8,6 +8,7 @@ import type { ExportSizeMode } from '../types'
 import { AsciiViewer } from './ascii-viewer'
 import { ConverterControls } from './converter-controls'
 import { ExportControls } from './export-controls'
+import { SourcePreview } from './source-preview'
 import { VideoDropzone } from './video-dropzone'
 
 export function VideoConverterApp() {
@@ -136,6 +137,10 @@ export function VideoConverterApp() {
 
         {/* Controls sidebar */}
         <aside className="w-full lg:w-64 xl:w-72 p-4 lg:p-6 flex-shrink-0">
+          <SourcePreview
+            videoRef={videoRef}
+            visible={!isExporting && (state.status === 'playing' || state.status === 'paused')}
+          />
           <ConverterControls
             config={config}
             state={state}
@@ -177,17 +182,6 @@ export function VideoConverterApp() {
           )}
         </aside>
       </main>
-
-      {/* Hidden video element for decoding */}
-      {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
-      <video
-        ref={videoRef}
-        loop
-        muted
-        playsInline
-        className="sr-only"
-        aria-hidden
-      />
     </div>
   )
 }
