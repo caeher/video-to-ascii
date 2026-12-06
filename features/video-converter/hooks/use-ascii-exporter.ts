@@ -269,7 +269,7 @@ export function useAsciiExporter({
                     downloadFormat: 'mp4',
                   })
                 },
-                { signal },
+                { signal, sourceFile: sourceFileRef.current },
               )
             } catch (encodeError) {
               if (isExportCancelled(encodeError) || abortRef.current) {

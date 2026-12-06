@@ -1,5 +1,6 @@
 import { fetchFile, toBlobURL } from '@ffmpeg/util'
 import { createFFmpegInstance, type FFmpegInstance } from './ffmpeg-loader'
+import { sourceHasAudioTrack } from './source-audio'
 
 const INIT_TIMEOUT_MS = 30_000
 const BLOB_PREP_TIMEOUT_MS = 90_000
@@ -13,7 +14,10 @@ export interface FfmpegLoadOptions {
   signal?: AbortSignal
 }
 
-export interface EncodeMp4LoadOptions extends FfmpegLoadOptions {}
+export interface EncodeMp4LoadOptions extends FfmpegLoadOptions {
+  /** Original upload. Its audio track is muxed when the file has one. */
+  sourceFile?: File | null
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -144,8 +148,57 @@ export function resetFFmpegCache(): void {
   loadPromise = null
 }
 
+const SOURCE_MEDIA_NAME = 'input_source.mp4'
+
+type Mp4EncodeMode = 'video-only' | 'with-audio'
+
 function asciiFrameFileName(frameIndex: number): string {
   return `frame_${String(frameIndex + 1).padStart(4, '0')}.png`
+}
+
+function mp4EncodeArgs(fps: number, mode: Mp4EncodeMode): string[] {
+  const frameRate = String(fps)
+  switch (mode) {
+    case 'video-only':
+      return [
+        '-framerate',
+        frameRate,
+        '-i',
+        'frame_%04d.png',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-y',
+        'output.mp4',
+      ]
+    case 'with-audio':
+      return [
+        '-framerate',
+        frameRate,
+        '-i',
+        'frame_%04d.png',
+        '-i',
+        SOURCE_MEDIA_NAME,
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0?',
+        '-shortest',
+        '-y',
+        'output.mp4',
+      ]
+    default: {
+      const unreachable: never = mode
+      throw new Error(`Unhandled MP4 encode mode: ${String(unreachable)}`)
+    }
+  }
 }
 
 function bytesFromFileData(data: Uint8Array | string): Uint8Array {
@@ -190,33 +243,37 @@ export async function encodeWrittenFramesToMp4(
     throw new Error('No frames to encode')
   }
 
-  const ffmpeg = await loadFFmpeg(loadOptions)
+  const { sourceFile, ...ffmpegOptions } = loadOptions ?? {}
+  const ffmpeg = await loadFFmpeg(ffmpegOptions)
+  const signal = loadOptions?.signal
+  let wroteSource = false
 
   try {
-    if (loadOptions?.signal?.aborted) {
+    if (signal?.aborted) {
       throw new DOMException('Export cancelled', 'AbortError')
     }
 
-    await ffmpeg.exec(
-      [
-        '-framerate',
-        String(fps),
-        '-i',
-        'frame_%04d.png',
-        '-c:v',
-        'libx264',
-        '-pix_fmt',
-        'yuv420p',
-        '-y',
-        'output.mp4',
-      ],
-      -1,
-      { signal: loadOptions?.signal },
-    )
+    let encodeMode: Mp4EncodeMode = 'video-only'
+    if (sourceFile && sourceFile.size > 0) {
+      const sourceBytes = await fetchFile(sourceFile)
+      if (signal?.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError')
+      }
+      if (sourceHasAudioTrack(sourceBytes)) {
+        wroteSource = true
+        await ffmpeg.writeFile(SOURCE_MEDIA_NAME, sourceBytes, { signal })
+        encodeMode = 'with-audio'
+      }
+    }
+
+    const exitCode = await ffmpeg.exec(mp4EncodeArgs(fps, encodeMode), -1, { signal })
+    if (exitCode !== 0) {
+      throw new Error(`MP4 encoding failed (ffmpeg exit ${exitCode})`)
+    }
 
     onProgress(95)
 
-    const data = await ffmpeg.readFile('output.mp4', 'binary', { signal: loadOptions?.signal })
+    const data = await ffmpeg.readFile('output.mp4', 'binary', { signal })
     const mp4Blob = new Blob([bytesFromFileData(data)], { type: 'video/mp4' })
 
     if (mp4Blob.size === 0) {
@@ -226,6 +283,9 @@ export async function encodeWrittenFramesToMp4(
     onProgress(100)
     return mp4Blob
   } finally {
+    if (wroteSource) {
+      await ffmpeg.deleteFile(SOURCE_MEDIA_NAME).catch(() => {})
+    }
     await cleanupFrameFiles(ffmpeg, frameCount)
   }
 }
