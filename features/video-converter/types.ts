@@ -1,5 +1,8 @@
 export type AsciiColorMode = 'phosphor' | 'white' | 'amber'
 
+/** Built-in ramps plus a user-supplied character set. Characters run dark → bright. */
+export type AsciiRampType = 'dense' | 'standard' | 'blocks' | 'binary' | 'matrix' | 'custom'
+
 export interface AsciiConverterConfig {
   /** Number of character columns in the ASCII output */
   cols: number
@@ -11,6 +14,10 @@ export interface AsciiConverterConfig {
   colorMode: AsciiColorMode
   /** Whether the output is inverted (bright chars for dark pixels) */
   invert: boolean
+  /** Preset ramp, or `custom` to use `customRamp` */
+  rampType: AsciiRampType
+  /** Character set used when `rampType` is `custom`, ordered dark → bright */
+  customRamp: string
 }
 
 export type ConverterStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'error'

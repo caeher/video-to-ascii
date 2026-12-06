@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AsciiConverterConfig, ConverterState } from '../types'
-import { pixelsToAscii } from '../utils/ascii-mapper'
+import { ASCII_RAMP_PRESETS, pixelsToAscii } from '../utils/ascii-mapper'
 import { getAsciiGridSize } from '../utils/grid-dimensions'
 
 const DEFAULT_CONFIG: AsciiConverterConfig = {
@@ -11,6 +11,8 @@ const DEFAULT_CONFIG: AsciiConverterConfig = {
   brightness: 0,
   colorMode: 'phosphor',
   invert: false,
+  rampType: 'dense',
+  customRamp: ASCII_RAMP_PRESETS.standard,
 }
 
 const IDLE_STATE: ConverterState = {
