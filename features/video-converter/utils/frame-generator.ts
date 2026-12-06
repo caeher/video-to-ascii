@@ -1,5 +1,5 @@
 import type { AsciiConverterConfig, ExportOptions } from '../types'
-import { pixelsToAscii } from './ascii-mapper'
+import { pixelsToAscii, resolveAsciiRamp } from './ascii-mapper'
 import { renderAsciiToCanvas, resolveFontFamily } from './ascii-renderer'
 import { getExportDimensions } from './grid-dimensions'
 
@@ -148,6 +148,7 @@ export async function generateAsciiFrames(
         config.contrast,
         config.brightness,
         config.invert,
+        resolveAsciiRamp(config.rampType, config.customRamp),
       )
 
       renderAsciiToCanvas(exportCtx, lines, {

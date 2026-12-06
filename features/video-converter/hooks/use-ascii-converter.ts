@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AsciiConverterConfig, ConverterState } from '../types'
-import { ASCII_RAMP_PRESETS, pixelsToAscii } from '../utils/ascii-mapper'
+import { ASCII_RAMP_PRESETS, pixelsToAscii, resolveAsciiRamp } from '../utils/ascii-mapper'
 import { getAsciiGridSize } from '../utils/grid-dimensions'
 
 const DEFAULT_CONFIG: AsciiConverterConfig = {
@@ -93,6 +93,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
       config.contrast,
       config.brightness,
       config.invert,
+      resolveAsciiRamp(config.rampType, config.customRamp),
     )
     setAsciiLines(lines)
     return true
@@ -258,6 +259,12 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
       startLoop()
     }
   }, [config, startLoop, state.status])
+
+  // Redraw the held frame when appearance settings change while paused
+  useEffect(() => {
+    if (state.status !== 'paused') return
+    renderAsciiFrame()
+  }, [config, renderAsciiFrame, state.status])
 
   // Cleanup on unmount
   useEffect(() => {

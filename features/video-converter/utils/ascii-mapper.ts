@@ -66,7 +66,7 @@ export function adjustPixel(value: number, contrast: number, brightness: number)
 
 /**
  * Converts RGBA pixel data from a canvas into a 2D array of ASCII chars.
- * `ramp` defaults to the dense preset so existing callers keep the original look.
+ * `ramp` is ordered dark → bright.
  */
 export function pixelsToAscii(
   data: Uint8ClampedArray,
@@ -75,7 +75,7 @@ export function pixelsToAscii(
   contrast: number,
   brightness: number,
   invert: boolean,
-  ramp: string = ASCII_RAMP_PRESETS.dense,
+  ramp: string,
 ): string[] {
   const lines: string[] = []
   const chars = ramp.length > 0 ? ramp : ASCII_RAMP_PRESETS.dense
