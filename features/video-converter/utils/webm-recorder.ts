@@ -11,17 +11,19 @@ export interface WebmEncodeOptions {
   shouldAbort?: () => boolean
 }
 
-export async function encodeFramesToWebm(
-  frames: Blob[],
+export interface WebmRecorderSession {
+  appendFrame: (blob: Blob) => Promise<void>
+  finish: () => Promise<Blob>
+  cancel: () => void
+}
+
+export function openWebmRecorder(
   width: number,
   height: number,
-  fps: number,
-  options: WebmEncodeOptions | ((progress: number) => void),
-): Promise<Blob> {
-  const { onProgress, shouldAbort } =
-    typeof options === 'function' ? { onProgress: options, shouldAbort: undefined } : options
-
-  if (frames.length === 0) {
+  totalFrames: number,
+  options: WebmEncodeOptions,
+): WebmRecorderSession {
+  if (totalFrames <= 0) {
     throw new Error('No frames to encode')
   }
 
@@ -42,6 +44,8 @@ export async function encodeFramesToWebm(
   const mimeType = getWebmMimeType()
   const recorder = new MediaRecorder(stream, { mimeType })
   const chunks: Blob[] = []
+  let appendedFrames = 0
+  let stopped = false
 
   const recorded = new Promise<Blob>((resolve, reject) => {
     recorder.ondataavailable = event => {
@@ -51,16 +55,22 @@ export async function encodeFramesToWebm(
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }))
   })
 
+  const stopRecorder = (): void => {
+    if (stopped || recorder.state === 'inactive') return
+    stopped = true
+    recorder.stop()
+  }
+
   recorder.start()
 
-  try {
-    for (let i = 0; i < frames.length; i++) {
-      if (shouldAbort?.()) {
-        recorder.stop()
+  return {
+    async appendFrame(blob: Blob): Promise<void> {
+      if (options.shouldAbort?.()) {
+        stopRecorder()
         throw new Error('Export cancelled')
       }
 
-      const bitmap = await createImageBitmap(frames[i])
+      const bitmap = await createImageBitmap(blob)
       ctx.drawImage(bitmap, 0, 0, width, height)
       bitmap.close()
 
@@ -68,24 +78,58 @@ export async function encodeFramesToWebm(
         track.requestFrame()
       }
 
+      appendedFrames += 1
       const progress =
-        FRAME_PROGRESS_START + ((i + 1) / frames.length) * FRAME_PROGRESS_RANGE
-      onProgress(progress)
+        FRAME_PROGRESS_START + (appendedFrames / totalFrames) * FRAME_PROGRESS_RANGE
+      options.onProgress(progress)
+    },
+
+    async finish(): Promise<Blob> {
+      if (appendedFrames === 0) {
+        stopRecorder()
+        throw new Error('No frames to encode')
+      }
+
+      stopRecorder()
+      const blob = await recorded
+
+      if (blob.size === 0) {
+        throw new Error('WebM encoding produced an empty file')
+      }
+
+      options.onProgress(100)
+      return blob
+    },
+
+    cancel(): void {
+      stopRecorder()
+    },
+  }
+}
+
+export async function encodeFramesToWebm(
+  frames: Blob[],
+  width: number,
+  height: number,
+  _fps: number,
+  options: WebmEncodeOptions | ((progress: number) => void),
+): Promise<Blob> {
+  const resolved =
+    typeof options === 'function' ? { onProgress: options, shouldAbort: undefined } : options
+
+  if (frames.length === 0) {
+    throw new Error('No frames to encode')
+  }
+
+  const session = openWebmRecorder(width, height, frames.length, resolved)
+
+  try {
+    for (const frame of frames) {
+      await session.appendFrame(frame)
     }
-
-    recorder.stop()
-    const blob = await recorded
-
-    if (blob.size === 0) {
-      throw new Error('WebM encoding produced an empty file')
-    }
-
-    onProgress(100)
-    return blob
+    return await session.finish()
   } catch (error) {
-    if (recorder.state !== 'inactive') {
-      recorder.stop()
-    }
+    session.cancel()
     throw error
   }
 }
