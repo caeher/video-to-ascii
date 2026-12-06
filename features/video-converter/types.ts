@@ -19,6 +19,10 @@ export interface ConverterState {
   status: ConverterStatus
   fps: number
   frameCount: number
+  /** Playback position in seconds */
+  currentTime: number
+  /** Media duration in seconds, or 0 before metadata is known */
+  duration: number
   errorMessage?: string
 }
 

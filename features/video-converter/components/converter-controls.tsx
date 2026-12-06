@@ -3,6 +3,7 @@
 import { Slider } from '@/components/ui/slider'
 import { cn } from '@/lib/utils'
 import type { AsciiColorMode, AsciiConverterConfig, ConverterState } from '../types'
+import { VideoTimeline } from './video-timeline'
 
 interface ConverterControlsProps {
   config: AsciiConverterConfig
@@ -10,6 +11,7 @@ interface ConverterControlsProps {
   onConfigChange: (patch: Partial<AsciiConverterConfig>) => void
   onPlay: () => void
   onPause: () => void
+  onSeek: (time: number) => void
   onReset: () => void
   disabled?: boolean
 }
@@ -68,6 +70,7 @@ export function ConverterControls({
   onConfigChange,
   onPlay,
   onPause,
+  onSeek,
   onReset,
   disabled = false,
 }: ConverterControlsProps) {
@@ -91,6 +94,17 @@ export function ConverterControls({
             [ RESET ]
           </TerminalButton>
         </div>
+        {isActive && (
+          <VideoTimeline
+            currentTime={state.currentTime}
+            duration={state.duration}
+            playing={isPlaying}
+            onSeek={onSeek}
+            onPlay={onPlay}
+            onPause={onPause}
+            disabled={disabled}
+          />
+        )}
       </div>
 
       {/* Resolution */}

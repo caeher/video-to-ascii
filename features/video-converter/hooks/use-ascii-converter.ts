@@ -13,6 +13,14 @@ const DEFAULT_CONFIG: AsciiConverterConfig = {
   invert: false,
 }
 
+const IDLE_STATE: ConverterState = {
+  status: 'idle',
+  fps: 0,
+  frameCount: 0,
+  currentTime: 0,
+  duration: 0,
+}
+
 interface UseAsciiConverterReturn {
   state: ConverterState
   asciiLines: string[]
@@ -24,6 +32,7 @@ interface UseAsciiConverterReturn {
   loadFile: (file: File) => void
   play: () => void
   pause: () => void
+  seek: (time: number) => void
   reset: () => void
   setIsExporting: (value: boolean) => void
 }
@@ -40,14 +49,17 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
   const [config, setConfig] = useState<AsciiConverterConfig>(DEFAULT_CONFIG)
   const [asciiLines, setAsciiLines] = useState<string[]>([])
   const [sourceFileName, setSourceFileName] = useState('')
-  const [state, setState] = useState<ConverterState>({
-    status: 'idle',
-    fps: 0,
-    frameCount: 0,
-  })
+  const [state, setState] = useState<ConverterState>(IDLE_STATE)
 
   const setIsExporting = useCallback((value: boolean) => {
     isExportingRef.current = value
+    if (value) return
+
+    const video = videoRef.current
+    if (!video) return
+    const duration = Number.isFinite(video.duration) ? video.duration : 0
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+    setState(prev => ({ ...prev, currentTime, duration }))
   }, [])
 
   // Create an offscreen canvas once
@@ -55,10 +67,11 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     canvasRef.current = document.createElement('canvas')
   }, [])
 
-  const processFrame = useCallback(() => {
+  const renderAsciiFrame = useCallback(() => {
     const video = videoRef.current
     const canvas = canvasRef.current
-    if (!video || !canvas || video.paused || video.ended || isExportingRef.current) return
+    if (!video || !canvas || video.readyState < 2 || isExportingRef.current) return false
+    if (!video.videoWidth || !video.videoHeight) return false
 
     const { cols, rows } = getAsciiGridSize(video.videoWidth, video.videoHeight, config.cols)
 
@@ -66,7 +79,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     canvas.height = rows
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    if (!ctx) return
+    if (!ctx) return false
 
     ctx.drawImage(video, 0, 0, cols, rows)
     const imageData = ctx.getImageData(0, 0, cols, rows)
@@ -80,23 +93,32 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
       config.invert,
     )
     setAsciiLines(lines)
+    return true
+  }, [config])
 
-    // FPS tracking
-    frameCountRef.current += 1
-    fpsCounterRef.current += 1
-    const now = performance.now()
-    if (now - fpsTimestampRef.current >= 1000) {
-      setState(prev => ({
-        ...prev,
-        fps: fpsCounterRef.current,
-        frameCount: frameCountRef.current,
-      }))
-      fpsCounterRef.current = 0
-      fpsTimestampRef.current = now
+  const processFrame = useCallback(() => {
+    const video = videoRef.current
+    if (!video || video.paused || video.ended || isExportingRef.current) return
+
+    const drew = renderAsciiFrame()
+
+    if (drew) {
+      frameCountRef.current += 1
+      fpsCounterRef.current += 1
+      const now = performance.now()
+      if (now - fpsTimestampRef.current >= 1000) {
+        setState(prev => ({
+          ...prev,
+          fps: fpsCounterRef.current,
+          frameCount: frameCountRef.current,
+        }))
+        fpsCounterRef.current = 0
+        fpsTimestampRef.current = now
+      }
     }
 
     rafRef.current = requestAnimationFrame(processFrame)
-  }, [config])
+  }, [renderAsciiFrame])
 
   const startLoop = useCallback(() => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current)
@@ -116,7 +138,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     if (!video) return
 
     stopLoop()
-    setState({ status: 'loading', fps: 0, frameCount: 0 })
+    setState({ ...IDLE_STATE, status: 'loading' })
     frameCountRef.current = 0
     fpsCounterRef.current = 0
     setSourceFileName(file.name)
@@ -125,7 +147,8 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     video.src = url
 
     video.onloadedmetadata = () => {
-      setState(prev => ({ ...prev, status: 'playing' }))
+      const duration = Number.isFinite(video.duration) ? video.duration : 0
+      setState(prev => ({ ...prev, status: 'playing', duration, currentTime: 0 }))
       video.play().catch(() => {
         setState(prev => ({ ...prev, status: 'error', errorMessage: 'Playback blocked by browser.' }))
       })
@@ -149,6 +172,24 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     stopLoop()
   }, [stopLoop])
 
+  const seek = useCallback((time: number) => {
+    const video = videoRef.current
+    if (!video || isExportingRef.current) return
+
+    const duration = video.duration
+    if (!Number.isFinite(duration) || duration <= 0) return
+
+    const next = Math.min(Math.max(time, 0), duration)
+    setState(prev => ({ ...prev, currentTime: next, duration }))
+
+    if (Math.abs(video.currentTime - next) < 0.001) {
+      if (video.paused || video.ended) renderAsciiFrame()
+      return
+    }
+
+    video.currentTime = next
+  }, [renderAsciiFrame])
+
   const reset = useCallback(() => {
     stopLoop()
     if (videoRef.current) {
@@ -159,7 +200,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     frameCountRef.current = 0
     fpsCounterRef.current = 0
     setSourceFileName('')
-    setState({ status: 'idle', fps: 0, frameCount: 0 })
+    setState(IDLE_STATE)
   }, [stopLoop])
 
   // Wire up video events to start/stop RAF loop
@@ -167,23 +208,46 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     const video = videoRef.current
     if (!video) return
 
+    const syncPlaybackPosition = () => {
+      if (isExportingRef.current) return
+      const duration = Number.isFinite(video.duration) ? video.duration : 0
+      const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+      setState(prev => {
+        if (prev.currentTime === currentTime && prev.duration === duration) return prev
+        return { ...prev, currentTime, duration }
+      })
+    }
+
     const onPlay = () => startLoop()
     const onPause = () => stopLoop()
     const onEnded = () => {
       stopLoop()
       setState(prev => ({ ...prev, status: 'paused' }))
+      syncPlaybackPosition()
+    }
+    const onSeeked = () => {
+      if (isExportingRef.current) return
+      syncPlaybackPosition()
+      renderAsciiFrame()
     }
 
     video.addEventListener('play', onPlay)
     video.addEventListener('pause', onPause)
     video.addEventListener('ended', onEnded)
+    video.addEventListener('seeked', onSeeked)
+    video.addEventListener('timeupdate', syncPlaybackPosition)
+    video.addEventListener('durationchange', syncPlaybackPosition)
+    syncPlaybackPosition()
 
     return () => {
       video.removeEventListener('play', onPlay)
       video.removeEventListener('pause', onPause)
       video.removeEventListener('ended', onEnded)
+      video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('timeupdate', syncPlaybackPosition)
+      video.removeEventListener('durationchange', syncPlaybackPosition)
     }
-  }, [startLoop, stopLoop])
+  }, [startLoop, stopLoop, renderAsciiFrame])
 
   // Restart loop when config changes while playing
   useEffect(() => {
@@ -212,6 +276,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     loadFile,
     play,
     pause,
+    seek,
     reset,
     setIsExporting,
   }

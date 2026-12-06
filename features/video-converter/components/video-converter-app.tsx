@@ -21,6 +21,7 @@ export function VideoConverterApp() {
     loadFile,
     play,
     pause,
+    seek,
     reset,
     setIsExporting,
   } = useAsciiConverter()
@@ -141,6 +142,7 @@ export function VideoConverterApp() {
             onConfigChange={handleConfigChange}
             onPlay={play}
             onPause={pause}
+            onSeek={seek}
             onReset={reset}
             disabled={isExporting}
           />
