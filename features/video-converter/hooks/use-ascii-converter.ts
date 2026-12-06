@@ -28,6 +28,7 @@ interface UseAsciiConverterReturn {
   asciiLines: string[]
   videoRef: React.RefObject<HTMLVideoElement | null>
   canvasRef: React.RefObject<HTMLCanvasElement | null>
+  sourceFileRef: React.RefObject<File | null>
   sourceFileName: string
   config: AsciiConverterConfig
   setConfig: React.Dispatch<React.SetStateAction<AsciiConverterConfig>>
@@ -42,6 +43,7 @@ interface UseAsciiConverterReturn {
 export function useAsciiConverter(): UseAsciiConverterReturn {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const sourceFileRef = useRef<File | null>(null)
   const rafRef = useRef<number | null>(null)
   const fpsTimestampRef = useRef<number>(0)
   const frameCountRef = useRef<number>(0)
@@ -140,6 +142,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     const video = videoRef.current
     if (!video) return
 
+    sourceFileRef.current = file
     stopLoop()
     setState({ ...IDLE_STATE, status: 'loading' })
     frameCountRef.current = 0
@@ -195,6 +198,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
 
   const reset = useCallback(() => {
     stopLoop()
+    sourceFileRef.current = null
     if (videoRef.current) {
       videoRef.current.pause()
       videoRef.current.src = ''
@@ -279,6 +283,7 @@ export function useAsciiConverter(): UseAsciiConverterReturn {
     asciiLines,
     videoRef,
     canvasRef,
+    sourceFileRef,
     sourceFileName,
     config,
     setConfig,

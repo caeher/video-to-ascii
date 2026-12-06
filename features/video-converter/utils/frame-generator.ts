@@ -2,6 +2,7 @@ import type { AsciiConverterConfig, ExportOptions } from '../types'
 import { pixelsToAscii, resolveAsciiRamp } from './ascii-mapper'
 import { renderAsciiToCanvas, resolveFontFamily } from './ascii-renderer'
 import { getExportDimensions } from './grid-dimensions'
+import { openWebCodecsFrameSource } from './webcodecs-frame-source'
 
 const DEFAULT_FPS = 30
 const SEEK_TIMEOUT_MS = 10_000
@@ -72,6 +73,118 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   })
 }
 
+interface SampleTarget {
+  sampleCtx: CanvasRenderingContext2D
+  exportCtx: CanvasRenderingContext2D
+  exportCanvas: HTMLCanvasElement
+  config: AsciiConverterConfig
+  width: number
+  height: number
+  cols: number
+  rows: number
+  fontFamily: string
+}
+
+async function renderSampledFrame(target: SampleTarget): Promise<Blob> {
+  const { sampleCtx, exportCtx, exportCanvas, config, width, height, cols, rows, fontFamily } = target
+  const imageData = sampleCtx.getImageData(0, 0, cols, rows)
+  const lines = pixelsToAscii(
+    imageData.data,
+    cols,
+    rows,
+    config.contrast,
+    config.brightness,
+    config.invert,
+    resolveAsciiRamp(config.rampType, config.customRamp),
+  )
+
+  renderAsciiToCanvas(exportCtx, lines, {
+    width,
+    height,
+    cols,
+    rows,
+    colorMode: config.colorMode,
+    fontFamily,
+  })
+
+  return canvasToBlob(exportCanvas)
+}
+
+async function emitSampledFrame(
+  target: SampleTarget,
+  frameIndex: number,
+  totalFrames: number,
+  callbacks: FrameGeneratorCallbacks,
+): Promise<void> {
+  const blob = await renderSampledFrame(target)
+  await callbacks.onFrameGenerated(blob, frameIndex)
+  callbacks.onProgress(
+    ((frameIndex + 1) / totalFrames) * FRAME_PROGRESS_WEIGHT,
+    frameIndex + 1,
+    totalFrames,
+  )
+}
+
+function isExportCancelled(error: unknown): boolean {
+  return error instanceof Error && error.message === 'Export cancelled'
+}
+
+async function captureWithWebCodecs(
+  source: Blob,
+  fps: number,
+  totalFrames: number,
+  target: SampleTarget,
+  callbacks: FrameGeneratorCallbacks,
+): Promise<boolean> {
+  const frames = await openWebCodecsFrameSource(source, fps, callbacks.shouldAbort)
+  if (!frames) return false
+
+  let emitted = 0
+  try {
+    for (let i = 0; i < totalFrames; i++) {
+      if (callbacks.shouldAbort()) throw new Error('Export cancelled')
+
+      const painted = await frames.paintFrame(target.sampleCtx, target.cols, target.rows, i)
+      if (!painted) {
+        if (emitted === 0) return false
+        throw new Error('WebCodecs frame capture ended before the export finished')
+      }
+
+      await emitSampledFrame(target, i, totalFrames, callbacks)
+      emitted += 1
+    }
+    return true
+  } catch (error) {
+    if (isExportCancelled(error) || emitted > 0) throw error
+    console.warn('WebCodecs frame capture failed, using video seeking:', error)
+    return false
+  } finally {
+    frames.close()
+  }
+}
+
+async function captureBySeeking(
+  video: HTMLVideoElement,
+  fps: number,
+  totalFrames: number,
+  target: SampleTarget,
+  callbacks: FrameGeneratorCallbacks,
+): Promise<void> {
+  for (let i = 0; i < totalFrames; i++) {
+    if (callbacks.shouldAbort()) throw new Error('Export cancelled')
+
+    await seekVideo(video, i / fps)
+    await waitForVideoFrame(video)
+
+    if (video.readyState < 2) {
+      throw new Error('Video frame not available for export')
+    }
+
+    target.sampleCtx.drawImage(video, 0, 0, target.cols, target.rows)
+    await emitSampledFrame(target, i, totalFrames, callbacks)
+  }
+}
+
 export function validateExportVideo(video: HTMLVideoElement, fps = DEFAULT_FPS): void {
   if (!video.videoWidth) {
     throw new Error('Video not ready for export.')
@@ -94,6 +207,7 @@ export async function generateAsciiFrames(
   config: AsciiConverterConfig,
   options: ExportOptions,
   callbacks: FrameGeneratorCallbacks,
+  source?: Blob | null,
 ): Promise<FrameGeneratorResult> {
   const fps = options.fps ?? DEFAULT_FPS
   validateExportVideo(video, fps)
@@ -117,54 +231,33 @@ export async function generateAsciiFrames(
     throw new Error('Could not create canvas context')
   }
 
-  const fontFamily = resolveFontFamily()
   const savedTime = video.currentTime
   const wasPlaying = !video.paused
   video.pause()
+
+  const target: SampleTarget = {
+    sampleCtx,
+    exportCtx,
+    exportCanvas,
+    config,
+    width,
+    height,
+    cols,
+    rows,
+    fontFamily: resolveFontFamily(),
+  }
 
   try {
     sampleCanvas.width = cols
     sampleCanvas.height = rows
 
-    for (let i = 0; i < totalFrames; i++) {
-      if (callbacks.shouldAbort()) {
-        throw new Error('Export cancelled')
-      }
+    const captured =
+      source && source.size > 0
+        ? await captureWithWebCodecs(source, fps, totalFrames, target, callbacks)
+        : false
 
-      const time = i / fps
-      await seekVideo(video, time)
-      await waitForVideoFrame(video)
-
-      if (video.readyState < 2) {
-        throw new Error('Video frame not available for export')
-      }
-
-      sampleCtx.drawImage(video, 0, 0, cols, rows)
-      const imageData = sampleCtx.getImageData(0, 0, cols, rows)
-      const lines = pixelsToAscii(
-        imageData.data,
-        cols,
-        rows,
-        config.contrast,
-        config.brightness,
-        config.invert,
-        resolveAsciiRamp(config.rampType, config.customRamp),
-      )
-
-      renderAsciiToCanvas(exportCtx, lines, {
-        width,
-        height,
-        cols,
-        rows,
-        colorMode: config.colorMode,
-        fontFamily,
-      })
-
-      const blob = await canvasToBlob(exportCanvas)
-      await callbacks.onFrameGenerated(blob, i)
-
-      const progress = ((i + 1) / totalFrames) * FRAME_PROGRESS_WEIGHT
-      callbacks.onProgress(progress, i + 1, totalFrames)
+    if (!captured) {
+      await captureBySeeking(video, fps, totalFrames, target, callbacks)
     }
   } finally {
     await seekVideo(video, savedTime).catch(() => {})

@@ -16,6 +16,7 @@ export function VideoConverterApp() {
     state,
     asciiLines,
     videoRef,
+    sourceFileRef,
     sourceFileName,
     config,
     setConfig,
@@ -37,6 +38,7 @@ export function VideoConverterApp() {
 
   const { exportState, exportVideo, cancelExport, retryExport, isCancelling } = useAsciiExporter({
     videoRef,
+    sourceFileRef,
     config,
     sourceFileName,
     onExportStart: handleExportStart,

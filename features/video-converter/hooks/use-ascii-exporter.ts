@@ -23,6 +23,7 @@ import { openWebmRecorder } from '../utils/webm-recorder'
 
 interface UseAsciiExporterOptions {
   videoRef: RefObject<HTMLVideoElement | null>
+  sourceFileRef: RefObject<File | null>
   config: AsciiConverterConfig
   sourceFileName: string
   onExportStart: () => void
@@ -69,6 +70,7 @@ function mapErrorMessage(message: string): string {
 
 export function useAsciiExporter({
   videoRef,
+  sourceFileRef,
   config,
   sourceFileName,
   onExportStart,
@@ -159,7 +161,7 @@ export function useAsciiExporter({
               onProgress: () => undefined,
               shouldAbort: () => abortRef.current,
               onFrameGenerated: blob => session.appendFrame(blob),
-            })
+            }, sourceFileRef.current)
 
             if (abortRef.current) throw new Error(EXPORT_CANCELLED)
             return await session.finish()
@@ -231,7 +233,7 @@ export function useAsciiExporter({
                   throw new AsciiFrameWriteError(error)
                 }
               },
-            })
+            }, sourceFileRef.current)
           } catch (error) {
             if (isExportCancelled(error) || abortRef.current) {
               throw new Error(EXPORT_CANCELLED)
@@ -332,7 +334,7 @@ export function useAsciiExporter({
         onExportEnd()
       }
     },
-    [videoRef, config, sourceFileName, onExportStart, onExportEnd, pause],
+    [videoRef, sourceFileRef, config, sourceFileName, onExportStart, onExportEnd, pause],
   )
 
   const retryExport = useCallback(() => {
