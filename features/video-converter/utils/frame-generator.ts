@@ -1,6 +1,13 @@
 import type { AsciiConverterConfig, ExportOptions } from '../types'
+import { isGenericFontFamily, primaryFontFamily } from './ascii-font'
 import { pixelsToAscii, resolveAsciiRamp } from './ascii-mapper'
 import { renderAsciiToCanvas, resolveFontFamily } from './ascii-renderer'
+import {
+  AsciiWorkerSession,
+  createAsciiWorker,
+  toTransferablePixels,
+} from './ascii-worker-client'
+import { findFontFaceUrl } from './font-source'
 import { getExportDimensions } from './grid-dimensions'
 import { openWebCodecsFrameSource } from './webcodecs-frame-source'
 
@@ -73,6 +80,12 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   })
 }
 
+interface AsciiFrameConverter {
+  session: AsciiWorkerSession | null
+  fontUrl: string | null
+  imageInWorker: boolean
+}
+
 interface SampleTarget {
   sampleCtx: CanvasRenderingContext2D
   exportCtx: CanvasRenderingContext2D
@@ -85,19 +98,11 @@ interface SampleTarget {
   fontFamily: string
 }
 
-async function renderSampledFrame(target: SampleTarget): Promise<Blob> {
-  const { sampleCtx, exportCtx, exportCanvas, config, width, height, cols, rows, fontFamily } = target
-  const imageData = sampleCtx.getImageData(0, 0, cols, rows)
-  const lines = pixelsToAscii(
-    imageData.data,
-    cols,
-    rows,
-    config.contrast,
-    config.brightness,
-    config.invert,
-    resolveAsciiRamp(config.rampType, config.customRamp),
-  )
-
+function paintAsciiImage(
+  target: SampleTarget,
+  lines: string[],
+): void {
+  const { exportCtx, config, width, height, cols, rows, fontFamily } = target
   renderAsciiToCanvas(exportCtx, lines, {
     width,
     height,
@@ -106,7 +111,80 @@ async function renderSampledFrame(target: SampleTarget): Promise<Blob> {
     colorMode: config.colorMode,
     fontFamily,
   })
+}
 
+function paintSampledPixels(target: SampleTarget, ramp: string): void {
+  const { sampleCtx, config, cols, rows } = target
+  const imageData = sampleCtx.getImageData(0, 0, cols, rows)
+  paintAsciiImage(
+    target,
+    pixelsToAscii(
+      imageData.data,
+      cols,
+      rows,
+      config.contrast,
+      config.brightness,
+      config.invert,
+      ramp,
+    ),
+  )
+}
+
+async function renderSampledFrame(
+  target: SampleTarget,
+  converter: AsciiFrameConverter,
+): Promise<Blob> {
+  const { sampleCtx, exportCtx, exportCanvas, config, width, height, cols, rows, fontFamily } = target
+  const ramp = resolveAsciiRamp(config.rampType, config.customRamp)
+  const session = converter.session
+
+  if (session && !session.disposed && !session.failed) {
+    const imageData = sampleCtx.getImageData(0, 0, cols, rows)
+    const pixels = toTransferablePixels(imageData.data)
+    const shared = {
+      pixels,
+      width: cols,
+      height: rows,
+      contrast: config.contrast,
+      brightness: config.brightness,
+      invert: config.invert,
+      ramp,
+    }
+
+    try {
+      if (converter.imageInWorker) {
+        const bitmap = await session.convertImage({
+          kind: 'image',
+          ...shared,
+          colorMode: config.colorMode,
+          exportWidth: width,
+          exportHeight: height,
+          fontFamily,
+          fontUrl: converter.fontUrl,
+        })
+        try {
+          exportCtx.shadowBlur = 0
+          exportCtx.drawImage(bitmap, 0, 0, width, height)
+        } finally {
+          bitmap.close()
+        }
+        return canvasToBlob(exportCanvas)
+      }
+
+      paintAsciiImage(target, await session.convertText({ kind: 'text', ...shared }))
+      return canvasToBlob(exportCanvas)
+    } catch (error) {
+      console.warn('[ascii-worker] Export frame fell back to the main thread', error)
+      if (converter.imageInWorker && !session.failed && !session.disposed) {
+        converter.imageInWorker = false
+      } else {
+        session.dispose()
+        converter.session = null
+      }
+    }
+  }
+
+  paintSampledPixels(target, ramp)
   return canvasToBlob(exportCanvas)
 }
 
@@ -115,8 +193,9 @@ async function emitSampledFrame(
   frameIndex: number,
   totalFrames: number,
   callbacks: FrameGeneratorCallbacks,
+  converter: AsciiFrameConverter,
 ): Promise<void> {
-  const blob = await renderSampledFrame(target)
+  const blob = await renderSampledFrame(target, converter)
   await callbacks.onFrameGenerated(blob, frameIndex)
   callbacks.onProgress(
     ((frameIndex + 1) / totalFrames) * FRAME_PROGRESS_WEIGHT,
@@ -135,6 +214,7 @@ async function captureWithWebCodecs(
   totalFrames: number,
   target: SampleTarget,
   callbacks: FrameGeneratorCallbacks,
+  converter: AsciiFrameConverter,
 ): Promise<boolean> {
   const frames = await openWebCodecsFrameSource(source, fps, callbacks.shouldAbort)
   if (!frames) return false
@@ -150,7 +230,7 @@ async function captureWithWebCodecs(
         throw new Error('WebCodecs frame capture ended before the export finished')
       }
 
-      await emitSampledFrame(target, i, totalFrames, callbacks)
+      await emitSampledFrame(target, i, totalFrames, callbacks, converter)
       emitted += 1
     }
     return true
@@ -169,6 +249,7 @@ async function captureBySeeking(
   totalFrames: number,
   target: SampleTarget,
   callbacks: FrameGeneratorCallbacks,
+  converter: AsciiFrameConverter,
 ): Promise<void> {
   for (let i = 0; i < totalFrames; i++) {
     if (callbacks.shouldAbort()) throw new Error('Export cancelled')
@@ -181,7 +262,7 @@ async function captureBySeeking(
     }
 
     target.sampleCtx.drawImage(video, 0, 0, target.cols, target.rows)
-    await emitSampledFrame(target, i, totalFrames, callbacks)
+    await emitSampledFrame(target, i, totalFrames, callbacks, converter)
   }
 }
 
@@ -235,6 +316,17 @@ export async function generateAsciiFrames(
   const wasPlaying = !video.paused
   video.pause()
 
+  const fontFamily = resolveFontFamily()
+  const worker = createAsciiWorker()
+  const session = worker ? new AsciiWorkerSession(worker) : null
+  const fontUrl = findFontFaceUrl(fontFamily)
+  const genericFont = isGenericFontFamily(primaryFontFamily(fontFamily))
+  const converter: AsciiFrameConverter = {
+    session,
+    fontUrl,
+    imageInWorker: session !== null && (genericFont || fontUrl !== null),
+  }
+
   const target: SampleTarget = {
     sampleCtx,
     exportCtx,
@@ -244,7 +336,7 @@ export async function generateAsciiFrames(
     height,
     cols,
     rows,
-    fontFamily: resolveFontFamily(),
+    fontFamily,
   }
 
   try {
@@ -253,13 +345,15 @@ export async function generateAsciiFrames(
 
     const captured =
       source && source.size > 0
-        ? await captureWithWebCodecs(source, fps, totalFrames, target, callbacks)
+        ? await captureWithWebCodecs(source, fps, totalFrames, target, callbacks, converter)
         : false
 
     if (!captured) {
-      await captureBySeeking(video, fps, totalFrames, target, callbacks)
+      await captureBySeeking(video, fps, totalFrames, target, callbacks, converter)
     }
   } finally {
+    converter.session?.dispose()
+    converter.session = null
     await seekVideo(video, savedTime).catch(() => {})
     if (wasPlaying) {
       await video.play().catch(() => {})
